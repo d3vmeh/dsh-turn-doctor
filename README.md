@@ -59,11 +59,13 @@ If the timing isn't enough to distinguish two possible causes, it says that rath
 dsh plugin --profile web add dsh-turn-doctor
 ```
 
+In the desktop app, install `dsh-turn-doctor` from the Plugins page instead.
+
 That's it.
 
-Verdicts are printed in the dsh terminal. You can also run `/why` in chat to see recent verdicts for the current session, including subagents.
+Verdicts are printed in the dsh terminal. You can also run `/why` in chat to see recent verdicts for the current session, including subagents. The desktop app has no terminal, so use `/why` there.
 
-If you've changed your route timeouts from the defaults, add them to `~/.dsh/profiles/web/cordis.patch.yml` so turn-doctor can classify failures correctly:
+If you've changed your route timeouts from the defaults, add them to `~/.dsh/profiles/web/cordis.patch.yml` (`profiles/desktop` for the desktop app) so turn-doctor can classify failures correctly. A new file ends with a line that is only `[]`. Replace that line, because dsh won't start if there is anything after it.
 
 ```yaml
 - id: turn-doctor
