@@ -78,4 +78,25 @@ describe('apply', () => {
     } finally { console.log = orig }
     expect(printed).toEqual(['turn-doctor: hello'])
   })
+
+  describe('dsh 0.4, which reports every finished attempt', () => {
+    const listen = () => {
+      const ctx = fakeCtx(); apply(ctx, {})
+      return { ctx, finish: ctx._.listeners['agent/request-finish'][0] }
+    }
+    const payload = (reason) => ({ agent: { session: fakeSession() }, turn: 1, step: 1, config: { provider: 'p', model: 'm' }, reason })
+    const failure = { code: 'SERVER', message: '500: boom', status: 500 }
+    it('explains a failed attempt and always leaves the decision to dsh', async () => {
+      const { ctx, finish } = listen()
+      expect(await finish(payload({ kind: 'error', failure }), async () => 'theirs')).toBe('theirs')
+      const lines = ctx._.logs.map((l) => l[1]).join('\n')
+      expect(lines).toMatch(/turn 1 attempt 1/)
+      expect(lines).toMatch(/5xx/)
+    })
+    it('stays silent about attempts that worked', async () => {
+      const { ctx, finish } = listen()
+      for (const kind of ['stop', 'tool-calls', 'max-tokens']) expect(await finish(payload({ kind }), async () => undefined)).toBeUndefined()
+      expect(ctx._.logs).toEqual([])
+    })
+  })
 })

@@ -304,10 +304,19 @@ export function apply(ctx, config = {}, internals = {}) {
 
   ctx.effect(() => ctx.on('llm/stream', (options, next) => stopwatch.wrap(options, next)), 'turn-doctor: stopwatch')
   ctx.effect(() => ctx.on('session/event', (session, event) => collector.onSessionEvent(session, event)), 'turn-doctor: session events')
-  ctx.effect(() => ctx.on('agent/request-error', (payload, next) => {
+  const explain = (payload) => {
     try { collector.onRequestError(payload) } catch (error) { reporter.internalError(error) }
+  }
+  ctx.effect(() => ctx.on('agent/request-error', (payload, next) => {
+    explain(payload)
     return next()
   }), 'turn-doctor: request errors')
+  // dsh 0.4 sends this one instead, after every attempt. Only a failed one carries a failure.
+  ctx.effect(() => ctx.on('agent/request-finish', (payload, next) => {
+    const failure = payload.reason?.failure
+    if (failure !== undefined) explain({ ...payload, failure, provider: payload.config?.provider })
+    return next()
+  }), 'turn-doctor: finished requests')
   ctx.effect(() => ctx.commands.register({
     name: 'why',
     description: 'Explain recent turn failures',
