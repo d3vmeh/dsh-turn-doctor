@@ -26,7 +26,7 @@ Example:
 turn-doctor: session=session-ccc41e50 turn 1 attempt 1
   verdict: Node's HTTP headers timer (undici) gave up waiting for the server's first response after 300.6 s.
   evidence: no reply bytes in 300.6 s
-  fix: install dsh-fetch-timeouts to raise Node's HTTP timers; on llama.cpp this usually means the request was deferred behind a busy slot
+  fix: install dsh-fetch-timeouts to raise Node's HTTP timers, or raise its limits if it is installed; on llama.cpp this usually means the request was deferred behind a busy slot
 ```
 
 It also catches a couple of failures that are otherwise easy to miss, including failed compactions and tool timeouts.
@@ -37,17 +37,17 @@ It also catches a couple of failures that are otherwise easy to miss, including 
 | --------------------------- | ------------------------------------------------------- | -------------------------------------------------------------------------------------- |
 | dsh idle watchdog           | `pi-ai stream idle timeout after Nms`                   | Raise `streamIdleTimeoutMs`; if the request was queued, check the gate or `--parallel` |
 | Node headers timer (undici) | `Request timed out.` with no bytes at ~300 s            | Install/configure `dsh-fetch-timeouts`                                                 |
-| SDK request timer           | `Request timed out.` at around `timeoutMs`              | Raise `timeoutMs` on the route                                                         |
-| Node body timer (undici)    | `terminated` after ~300 s without data mid-response     | `dsh-fetch-timeouts`, or configure the server to send data/pings                       |
+| SDK request timer           | `Request timed out.` at around `timeoutMs` (10 minutes if not set) | Raise `timeoutMs` on the route                                              |
+| Node body timer (undici)    | `terminated` after ~300 s without data mid-response (`Body Timeout Error` on dsh 0.2.2 and later) | `dsh-fetch-timeouts`, or configure the server to send data/pings |
 | Server closed/crashed       | `terminated` or `Connection error.` after a short gap   | Check the model server logs                                                            |
-| Server unreachable          | `Connection error.` almost immediately                  | Check that the server is running and the URL/port are correct                          |
+| Server unreachable          | `Connection error.` almost immediately, or a timeout after about 10 s | Check that the server is running and the URL/port are correct            |
 | Context overflow            | `request (N tokens) exceeds the available context size` | Compact, increase context, or lower the compaction threshold                           |
 | Empty response              | Request completes with no content                       | Check `maxTokens` / reasoning effort                                                   |
 | dsh-llm-gate queue          | `QUEUE_TIMEOUT`, `QUEUE_FULL`                           | Raise `queueTimeoutMs` or reduce subagent concurrency                                  |
 | GPU fault                   | `ErrorDeviceLost`, `decode() failed`                    | Restart the server; try a smaller context                                              |
 | llama.cpp router reload     | `500 proxy error`                                       | Check `--models-max`                                                                   |
 | Failed compaction           | `summarization truncated at the token cap`              | Raise the compaction preset's summary cap                                              |
-| Tool timeout                | `tool call timed out after Nms`                         | Raise that tool's `timeoutMs`                                                          |
+| Tool timeout                | `tool call timed out after Nms`                         | Raise that tool's timeout (`timeoutMs`; `fetchTimeoutMs` or `searchTimeoutMs` for the web tools) |
 
 Each retry attempt is diagnosed separately. dsh already shows retry countdowns, so turn-doctor doesn't duplicate them.
 
@@ -63,7 +63,7 @@ In the desktop app, install `dsh-turn-doctor` from the Plugins page instead.
 
 That's it.
 
-Verdicts are printed in the dsh terminal. You can also run `/why` in chat to see recent verdicts for the current session, including subagents. The desktop app has no terminal, so use `/why` there.
+Verdicts are printed in the dsh terminal (on stderr). You can also run `/why` in chat to see recent verdicts for the current session, including subagents. The desktop app has no terminal, so use `/why` there.
 
 If you've changed your route timeouts from the defaults, add them to `~/.dsh/profiles/web/cordis.patch.yml` (`profiles/desktop` for the desktop app) so turn-doctor can classify failures correctly. A new file ends with a line that is only `[]`. Replace that line, because dsh won't start if there is anything after it.
 
@@ -78,12 +78,13 @@ If you've changed your route timeouts from the defaults, add them to `~/.dsh/pro
     keep: 10                       # verdicts kept per session for /why
 ```
 
-If a provider isn't configured, turn-doctor assumes the standard 300-second defaults.
+Set only the ones you changed. For the rest turn-doctor assumes the defaults: 300 seconds for dsh's idle limit and for Node's timers, and 10 minutes for `timeoutMs`.
 
 ## Notes
 
 * turn-doctor only diagnoses failures. It doesn't retry requests, change settings, or inject anything into the model context.
-* If the SDK timer and undici headers timer are both set to 300 seconds, a first-byte timeout can be ambiguous. In that case, turn-doctor reports undici because fixing it requires `dsh-fetch-timeouts`; dsh can't change that timer itself.
+* On dsh 0.2.2 and later, routes that speak the OpenAI protocols say in the error text which timer fired, so the verdict is exact. On Anthropic-style routes and on dsh 0.1 turn-doctor goes by the timing: it picks the timer whose value is closest, and the SDK timer when both are set to the same value, because that one fires first.
+* When dsh-context-budget pauses compaction, the skipped attempts are not reported here. context-budget prints its own line for that.
 * Verdicts live in memory for the life of the dsh process (the last few per session, for `/why`). They are not written to the session log: dsh refuses to load a log containing event types it does not know, so a plugin event there would make the session unresumable.
 * [dsh-error-lens](https://github.com/Wanbinyu/dsh-error-lens) is related, but solves a different problem: it shows recent failures in a web panel grouped by HTTP status. turn-doctor uses request timing to distinguish the different timeout layers, and also covers compactions and tool calls.
 
