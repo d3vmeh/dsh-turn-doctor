@@ -3,16 +3,17 @@ export function fakeCtx() {
   const logs = []
   const commands = []
   const state = { exporter: undefined }
+  const disposers = []
   return {
     on: (ev, fn) => { (listeners[ev] ??= []).push(fn); return () => {} },
-    effect: (fn) => fn(),
+    effect: (fn) => { disposers.push(fn()) },
     logger: {
       info: (...a) => logs.push(['info', ...a]),
       warn: (...a) => logs.push(['warn', ...a]),
       exporter: (e) => { state.exporter = e },
     },
     commands: { register: (c) => { commands.push(c); return () => {} } },
-    _: { listeners, logs, commands, get exporter() { return state.exporter } },
+    _: { listeners, logs, commands, disposers, get exporter() { return state.exporter } },
   }
 }
 

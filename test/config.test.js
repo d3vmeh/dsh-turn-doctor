@@ -7,11 +7,11 @@ describe('Config', () => {
     expect(c.keep).toBe(10)
     expect(c.providers).toEqual({})
   })
-  it('fills provider defaults', () => {
+  it('keeps only what the user set, so a verdict can tell their values from the defaults', () => {
     const c = new Config({ providers: { llamacpp: { streamIdleTimeoutMs: 7200000 } } })
     expect(c.providers.llamacpp.streamIdleTimeoutMs).toBe(7200000)
-    expect(c.providers.llamacpp.undiciTimeoutMs).toBe(300000)
-    expect(c.providers.llamacpp.timeoutMs).toBe(300000)
+    expect(c.providers.llamacpp.undiciTimeoutMs).toBeUndefined()
+    expect(c.providers.llamacpp.timeoutMs).toBeUndefined()
   })
   it('rejects non-positive values', () => {
     expect(() => new Config({ providers: { x: { timeoutMs: 0 } } })).toThrow()

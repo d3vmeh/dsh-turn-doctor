@@ -5,15 +5,17 @@ export const inject = ['commands']
 
 export const DEFAULT_TIMEOUTS = Object.freeze({
   streamIdleTimeoutMs: 300000,
-  timeoutMs: 300000,
+  // dsh passes no timeout unless the route sets timeoutMs, so the OpenAI SDK's own 10 minutes apply.
+  timeoutMs: 600000,
   undiciTimeoutMs: 300000,
 })
 
+// No defaults here: a verdict tells the values the user set from the ones it assumes.
 export const Config = Schema.object({
   providers: Schema.dict(Schema.object({
-    streamIdleTimeoutMs: Schema.number().min(1).default(DEFAULT_TIMEOUTS.streamIdleTimeoutMs),
-    timeoutMs: Schema.number().min(1).default(DEFAULT_TIMEOUTS.timeoutMs),
-    undiciTimeoutMs: Schema.number().min(1).default(DEFAULT_TIMEOUTS.undiciTimeoutMs),
+    streamIdleTimeoutMs: Schema.number().min(1),
+    timeoutMs: Schema.number().min(1),
+    undiciTimeoutMs: Schema.number().min(1),
   })).default({}),
   keep: Schema.number().min(1).max(100).default(10),
 })
@@ -22,6 +24,9 @@ export const Config = Schema.object({
 const sec = (ms) => (ms / 1000).toFixed(1)
 const NEAR = 0.15
 const near = (x, target) => x != null && target > 0 && Math.abs(x - target) <= target * NEAR
+const CONNECT_MS = 15000   // Node gives a connection 10 s
+// A key that the settings file names but leaves empty is null, and counts as not set.
+const defined = (object) => Object.fromEntries(Object.entries(object ?? {}).filter(([, value]) => value != null))
 
 export function evidenceOf(record) {
   if (!record) return 'no timing recorded for this call'
@@ -32,51 +37,92 @@ export function evidenceOf(record) {
 }
 
 const FETCH_HINT = "install dsh-fetch-timeouts to raise Node's HTTP timers"
+const RECENT_MS = 5000
 
+/** `configured`: the timeouts the user set for this route, or true when all three are theirs. */
 export function classify({ code = 'UNKNOWN', message = '', record, timeouts, configured = false }) {
-  timeouts = { ...DEFAULT_TIMEOUTS, ...timeouts }
+  timeouts = { ...DEFAULT_TIMEOUTS, ...defined(timeouts) }
   const elapsed = record ? (record.endedAt ?? record.startedAt) - record.startedAt : undefined
   const chunks = record?.chunks ?? 0
-  const gap = record?.longestGapMs
+  // The silence that ended in the failure. A slow start of the same call is not what a body timer saw last.
+  const gap = record?.finalGapMs ?? record?.longestGapMs
   const evidence = evidenceOf(record)
-  const which = configured ? 'your configured' : 'the default'
+  const set = (key) => configured === true || (Boolean(configured) && configured[key] != null)
+  const which = (key) => (set(key) ? 'your configured' : 'the default')
+  // Only someone who told us they raised Node's timers is asked to raise them further. The time alone does not
+  // say it: the request may have waited in a queue first, or the server sent keepalive pings.
+  const raised = set('undiciTimeoutMs') && timeouts.undiciTimeoutMs > DEFAULT_TIMEOUTS.undiciTimeoutMs
+  const fetchHint = raised
+    ? 'raise headersTimeoutMs and bodyTimeoutMs of dsh-fetch-timeouts further'
+    : `${FETCH_HINT}, or raise its limits if it is installed`
   const v = (layer, confidence, verdict, hint, extraEvidence) =>
     ({ layer, confidence, verdict, hint, evidence: extraEvidence ?? evidence })
+  const after = elapsed === undefined ? '' : ` after ${sec(elapsed)} s`
+  const headers = (confidence) => v('undici-headers', confidence,
+    `Node's HTTP headers timer (undici) gave up waiting for the server's first response${after}.`,
+    `${fetchHint}; on llama.cpp this usually means the request was deferred behind a busy slot`)
+  const sdk = (confidence) => v('sdk-timer', confidence,
+    `the SDK request timer (timeoutMs) expired${after} with no response headers.`,
+    'raise llm-pi-ai.providers.<route>.timeoutMs')
+  const unreachable = (confidence) => v('server-unreachable', confidence,
+    `the connection failed${after}; the server did not answer at all.`,
+    'is the model server running, and is the route base URL and port right?')
 
   const watchdog = /stream idle timeout after (\d+)ms/.exec(message)
   if (watchdog) {
+    const fired = Number(watchdog[1])
     const base = `raise llm-pi-ai.providers.<route>.streamIdleTimeoutMs (it fired at ${watchdog[1]} ms)`
-    const hint = chunks === 0
-      ? `${base}; no reply bytes ever arrived, so on llama.cpp the request may have been queued behind a busy slot (dsh-llm-gate or --parallel help)`
-      : base
-    return v('dsh-watchdog', 'exact', `dsh's own idle watchdog gave up after ${sec(Number(watchdog[1]))} s of silence.`, hint)
+    const queued = chunks === 0
+      ? '; no reply bytes ever arrived, so on llama.cpp the request may have been queued behind a busy slot (dsh-llm-gate or --parallel help)'
+      : ''
+    // Raising only dsh's limit runs into Node's, unless the server keeps the connection busy. A watchdog that
+    // waited much longer than Node's limit shows that Node's timers are not in the way.
+    const nodeNext = near(fired, timeouts.undiciTimeoutMs)
+      ? `; Node's HTTP timers end a silent request after ${sec(timeouts.undiciTimeoutMs)} s as well, so with a server that sends no keepalive pings (Ollama, LM Studio) also ${raised ? 'raise the limits of dsh-fetch-timeouts' : 'install dsh-fetch-timeouts'}`
+      : ''
+    return v('dsh-watchdog', 'exact', `dsh's own idle watchdog gave up after ${sec(fired)} s of silence.`, base + queued + nodeNext)
   }
-  if (code === 'TIMEOUT' && /request timed out/i.test(message)) {
-    if (chunks === 0 && near(elapsed, timeouts.undiciTimeoutMs))
-      return v('undici-headers', 'timing',
-        `Node's HTTP headers timer (undici) gave up waiting for the server's first response after ${sec(elapsed)} s.`,
-        `${FETCH_HINT}; on llama.cpp this usually means the request was deferred behind a busy slot`)
-    if (chunks === 0 && near(elapsed, timeouts.timeoutMs))
-      return v('sdk-timer', 'timing',
-        `the SDK request timer (timeoutMs) expired after ${sec(elapsed)} s with no response headers.`,
-        'raise llm-pi-ai.providers.<route>.timeoutMs')
+  // dsh 0.2.2 and later add the cause to the text. It decides, whatever code dsh files the failure under.
+  // Not for an HTTP error: there the server answered, and such words in its reply are about a hop behind it.
+  const status = /^(\d{3})\b|API error \((\d{3})\)/.exec(message)
+  const answered = status !== null || ['SERVER', 'AUTH', 'RATE_LIMIT', 'INVALID_REQUEST', 'CONTEXT_WINDOW_EXCEEDED'].includes(code)
+  if (!answered) {
+    if (/UND_ERR_HEADERS_TIMEOUT|Headers Timeout Error|waiting for response headers/i.test(message)) return headers('exact')
+    if (/UND_ERR_BODY_TIMEOUT|Body Timeout Error/i.test(message))
+      return v('undici-body', 'exact',
+        `Node's HTTP body timer (undici) cut the reply${gap === undefined ? '' : ` after ${sec(gap)} s of silence`}.`,
+        `${fetchHint}, or use a server that sends keepalive pings (llama.cpp does, Ollama does not)`)
+    // Once the reply has started, the same words mean that the connection broke, which the rules further down cover.
+    if (chunks === 0 && /UND_ERR_CONNECT_TIMEOUT|Connect Timeout Error|ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ETIMEDOUT|ENETUNREACH|EAI_AGAIN/i.test(message)) return unreachable('exact')
+    if (code === 'TIMEOUT' && /This operation was aborted/i.test(message)) return sdk('exact')
+  }
+  if (!answered && code === 'TIMEOUT' && /request timed out/i.test(message)) {
+    if (chunks === 0) {
+      const nearUndici = near(elapsed, timeouts.undiciTimeoutMs)
+      const nearSdk = near(elapsed, timeouts.timeoutMs)
+      // Set to the same value, the SDK timer fires first.
+      if (nearSdk && (!nearUndici || Math.abs(elapsed - timeouts.timeoutMs) <= Math.abs(elapsed - timeouts.undiciTimeoutMs))) return sdk('timing')
+      if (nearUndici) return headers('timing')
+      if (elapsed !== undefined && elapsed < CONNECT_MS) return unreachable('timing')
+    }
     return v('undici-or-sdk', 'guess',
-      `a request timer expired after ${elapsed === undefined ? 'an unknown time' : `${sec(elapsed)} s`}; that matches neither ${which} undici timer (${sec(timeouts.undiciTimeoutMs)} s) nor ${which} timeoutMs (${sec(timeouts.timeoutMs)} s) closely.`,
+      `a request timer expired after ${elapsed === undefined ? 'an unknown time' : `${sec(elapsed)} s`}; that matches neither ${which('undiciTimeoutMs')} undici timer (${sec(timeouts.undiciTimeoutMs)} s) nor ${which('timeoutMs')} timeoutMs (${sec(timeouts.timeoutMs)} s) closely.`,
       `${FETCH_HINT}, or raise timeoutMs; if you have changed either, set providers.<route> in my config and I can be specific`)
   }
   const closedText = /terminated|other side closed|premature close/i.test(message)
-  if (code === 'TRANSPORT' || code === 'STREAM_CLOSED') {
-    if (closedText && chunks > 0 && near(gap, timeouts.undiciTimeoutMs))
+  const closedByPeer = /other side closed|UND_ERR_SOCKET|ECONNRESET/i.test(message)
+  if (!answered && (code === 'TRANSPORT' || code === 'STREAM_CLOSED')) {
+    if (closedText && !closedByPeer && chunks > 0 && near(gap, timeouts.undiciTimeoutMs))
       return v('undici-body', 'timing',
         `Node's HTTP body timer (undici) cut the reply after ${sec(gap)} s of silence mid-stream.`,
-        `${FETCH_HINT}, or use a server that sends keepalive pings (llama.cpp does, Ollama does not)`)
+        `${fetchHint}, or use a server that sends keepalive pings (llama.cpp does, Ollama does not)`)
     if ((closedText || /connection error/i.test(message)) && chunks > 0)
       return v('server-closed', 'timing', 'the model server closed the connection while replying.',
         'check the model server log: crash, model unload, or a proxy dropping the stream')
-    if (chunks === 0 && elapsed !== undefined && elapsed < 10000)
-      return v('server-unreachable', 'timing',
-        `the connection failed after ${sec(elapsed)} s; the server did not answer at all.`,
-        'is the model server running, and is the route base URL and port right?')
+    if (closedByPeer)
+      return v('server-closed', 'exact', 'the model server closed the connection before it answered.',
+        'check the model server log: crash, a model that failed to load, or a proxy dropping the request')
+    if (chunks === 0 && elapsed !== undefined && elapsed < 10000) return unreachable('timing')
     return v('transport', 'guess', 'the network transport failed; timing does not single out one layer.',
       `raw: ${code}: ${message}; possibilities: Node's HTTP timers (${FETCH_HINT}) or the server closing the connection`)
   }
@@ -110,6 +156,8 @@ export function classify({ code = 'UNKNOWN', message = '', record, timeouts, con
   }
   if (code === 'SERVER')
     return v('server-error', 'exact', 'the model server returned a 5xx error.', 'check the model server log')
+  if (status !== null)
+    return v('http-error', 'exact', `the model server answered with HTTP ${status[1] ?? status[2]}.`, `check the model server log; raw: ${message}`)
   return v('unknown', 'guess', 'no rule matched this failure.', `raw: ${code}: ${message}`)
 }
 
@@ -124,14 +172,28 @@ export function classifyCompaction(error, record, timeouts = DEFAULT_TIMEOUTS, c
       verdict: 'the compaction model produced no summary text (probably only reasoning).',
       hint: 'lower reasoningEffort for the compaction call or raise its token cap',
       evidence: error }
-  return classify({ code: 'UNKNOWN', message: error, record, timeouts, configured })
+  return classify({ code: codeFromText(error), message: error, record, timeouts, configured })
+}
+
+/** A failed compaction carries only the error text, so read from it what dsh would put in the code. */
+function codeFromText(text) {
+  const status = /^(\d{3})\b/.exec(text)?.[1]
+  if (status === '401' || status === '403') return 'AUTH'
+  if (status === '429') return 'RATE_LIMIT'
+  if (status?.startsWith('5')) return 'SERVER'
+  if (/\btimed?\s*out\b|timeout/i.test(text)) return 'TIMEOUT'
+  if (/terminated|other side closed|premature close|connection error|\bsocket\b|\bnetwork\b|fetch failed|ECONN/i.test(text)) return 'TRANSPORT'
+  return 'UNKNOWN'
 }
 
 export function classifyToolTimeout(toolName, message) {
   return { layer: 'tool-timeout', confidence: 'exact',
     verdict: `the tool ${toolName} hit its own deadline; the turn continued without its result.`,
-    hint: "raise that tool's timeoutMs in its plugin config", evidence: message }
+    hint: "raise that tool's timeout in its plugin config (timeoutMs for most tools, fetchTimeoutMs or searchTimeoutMs for the web tools)", evidence: message }
 }
+
+// dsh-llm-gate notes here when a request left its queue.
+const DISPATCHED = Symbol.for('dsh-llm-gate.dispatched')
 
 export function createStopwatch(now) {
   const last = new Map()
@@ -146,29 +208,52 @@ export function createStopwatch(now) {
   async function* wrap(options, next) {
     const record = { sessionId: options.sessionId, provider: options.provider, model: options.model,
       purpose: options.purpose, startedAt: now(), firstChunkAt: undefined, endedAt: undefined,
-      longestGapMs: 0, chunks: 0, finish: undefined }
+      longestGapMs: 0, finalGapMs: undefined, chunks: 0, finish: undefined, failed: false }
     let lastAt = record.startedAt
+    let lastContentAt = record.startedAt
+    // If this listener runs outside dsh-llm-gate, the clock started while the request still waited for a slot.
+    const leaveQueue = () => {
+      const sent = globalThis[DISPATCHED]?.get(options)
+      if (!(sent > record.startedAt)) return
+      record.startedAt = sent
+      lastAt = Math.max(lastAt, sent)
+      lastContentAt = Math.max(lastContentAt, sent)
+    }
+    const fail = (t) => { leaveQueue(); record.failed = true; record.finalGapMs = t - lastContentAt }
     try {
       for await (const chunk of next()) {
         const t = now()
+        leaveQueue()
         if (t - lastAt > record.longestGapMs) record.longestGapMs = t - lastAt
         lastAt = t
         // usage and finish chunks are synthesized even on the error path, so only
         // content chunks count as reply bytes (verified live: a request that got
         // zero network bytes still yields usage + finish at failure time)
-        if (chunk?.type === 'finish') record.finish = chunk.reason
-        else if (chunk?.type !== 'usage') {
+        if (chunk?.type === 'finish') {
+          record.finish = chunk.reason
+          if (chunk.reason?.kind === 'error') fail(t)
+        } else if (chunk?.type !== 'usage') {
           if (record.chunks === 0) record.firstChunkAt = t
           record.chunks += 1
+          lastContentAt = t
         }
         yield chunk
       }
+    } catch (error) {
+      fail(now())
+      throw error
     } finally {
       record.endedAt = now()
       store(record)
     }
   }
-  return { wrap, store, lastFor: (id, purpose) => last.get(keyOf(id, purpose)), size: () => last.size }
+  const lastFor = (id, purpose) => last.get(keyOf(id, purpose))
+  /** The last call, if it ended just now. An older one is not what failed. */
+  const recentFor = (id, purpose) => {
+    const record = lastFor(id, purpose)
+    return record !== undefined && now() - (record.endedAt ?? record.startedAt) <= RECENT_MS ? record : undefined
+  }
+  return { wrap, store, lastFor, recentFor, size: () => last.size }
 }
 
 const capAt200 = (map, key) => {
@@ -195,6 +280,8 @@ export function createReporter(ctx, config, now = Date.now) {
   return { report, list: (id) => rings.get(id) ?? [], rings }
 }
 
+const PAUSED_BY_BUDGET = /context-budget paused compaction/
+
 export function createCollector({ stopwatch, reporter, config }) {
   const seen = new Map()
   const remember = (session, key) => {
@@ -211,15 +298,19 @@ export function createCollector({ stopwatch, reporter, config }) {
       if (reporter.internalError) reporter.internalError(error)
     }
   }
-  const timeoutsFor = (provider) => ({ ...DEFAULT_TIMEOUTS, ...config.providers?.[provider] })
-  const isConfigured = (provider) => Boolean(config.providers?.[provider])
-  const origin = (session) => String(session.id).startsWith('session-') ? undefined : 'subagent'
+  const timeoutsFor = (provider) => ({ ...DEFAULT_TIMEOUTS, ...defined(config.providers?.[provider]) })
+  const configuredFor = (provider) => config.providers?.[provider] ?? false
+  // dsh 0.2 and later say it in the header. On 0.1 only the id tells: main sessions start with "session-".
+  const origin = (session) => {
+    if (session.header?.isSeeded !== undefined) return session.header.origin === 'subagent' ? 'subagent' : undefined
+    return String(session.id).startsWith('session-') ? undefined : 'subagent'
+  }
   // dsh 0.1.1 exposes the session log as `events`; 0.1.2 (alpha.4 onward) only through snapshotEvents().
   const logOf = (session) => (typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : session.events) ?? []
   const lastRetry = (session, turn, step) => logOf(session).findLast(
     (e) => e.type === 'llm/retry' && e.data.turn === turn && (step === undefined || e.data.step === step))?.data
 
-  const modelVerdict = (session, { turn, step, provider, failure, attempt, terminal, retrying }) => {
+  const modelVerdict = (session, { turn, step, provider, failure, attempt, attemptId, terminal, retrying }) => {
     if (failure?.code === 'ABORTED') return
     if (terminal) {
       const prev = reporter.list(session.id).findLast((x) => x.kind === 'model' && x.turn === turn)
@@ -229,11 +320,19 @@ export function createCollector({ stopwatch, reporter, config }) {
         return
       }
     }
-    const key = terminal ? `m:${turn}:t` : `m:${turn}:${step}:${attempt}`
-    if (!remember(session, key)) return
-    const record = stopwatch.lastFor(session.id)
+    const numbered = `m:${turn}:${step}:${attempt}`
+    if (terminal) {
+      if (!remember(session, `m:${turn}:t`)) return
+    } else if (attemptId !== undefined) {
+      // dsh 0.4 names every attempt. The number alone repeats when dsh retries without a retry event.
+      if (!remember(session, `m:a:${attemptId}`)) return
+      remember(session, numbered)   // the retry event for this attempt, if one follows, is the same failure
+    } else if (!remember(session, numbered)) return
+    // The last call of the session is the failed one only if it failed, just now. Otherwise something else ended the turn.
+    const last = stopwatch.recentFor(session.id)
+    const record = last?.failed === false ? undefined : last
     const verdict = classify({ code: failure?.code, message: failure?.message, record,
-      timeouts: timeoutsFor(provider), configured: isConfigured(provider) })
+      timeouts: timeoutsFor(provider), configured: configuredFor(provider) })
     let evidence = verdict.evidence
     if (terminal) {
       const retry = lastRetry(session, turn)
@@ -249,6 +348,8 @@ export function createCollector({ stopwatch, reporter, config }) {
       modelVerdict(session, { turn: d.turn, step: d.step, provider: d.provider, failure: d.failure,
         attempt: d.retry, retrying: { retry: d.retry, maxRetries: d.maxRetries, delayMs: d.delayMs } })
     } else if (event.type === 'turn/end' && d.reason?.kind === 'error') {
+      // dsh-context-budget stopped a compaction on purpose and says so itself.
+      if (PAUSED_BY_BUDGET.test(d.reason.error?.message ?? '')) return
       modelVerdict(session, { turn: d.turn, provider: session.requestHeader?.()?.config?.provider,
         failure: d.reason.error, attempt: (lastRetry(session, d.turn)?.retry ?? 0) + 1, terminal: true })
     } else if (event.type === 'turn/end' && d.reason?.kind === 'max-tokens') {
@@ -257,11 +358,14 @@ export function createCollector({ stopwatch, reporter, config }) {
           origin: origin(session),
           verdict: 'the turn stopped because the output token cap was reached.',
           evidence: 'turn/end reason max-tokens',
-          hint: 'raise maxTokens on the route, or ask the model to continue' })
+          hint: 'raise maxTokens on the model, or ask the model to continue; on a local route dsh may have lowered the limit by itself, which dsh-output-room corrects' })
       }
     } else if (event.type === 'compaction/end' && d.error) {
+      // dsh-context-budget skips a compaction that keeps not helping and says so itself.
+      if (PAUSED_BY_BUDGET.test(d.error)) return
       if (remember(session, `c:${event.seq}`)) {
-        reporter.report(session, { ...classifyCompaction(d.error, stopwatch.lastFor(session.id, 'compaction')),
+        const record = stopwatch.recentFor(session.id, 'compaction')
+        reporter.report(session, { ...classifyCompaction(d.error, record, timeoutsFor(record?.provider), configuredFor(record?.provider)),
           kind: 'compaction', origin: origin(session) })
       }
     } else if (event.type === 'tool/result' && d.error?.code === 'TOOL_TIMEOUT') {
@@ -282,11 +386,24 @@ export function createCollector({ stopwatch, reporter, config }) {
   const onRequestError = contain((payload) => {
     const session = payload.agent.session
     modelVerdict(session, { turn: payload.turn, step: payload.step, provider: payload.provider,
-      failure: payload.failure,
+      failure: payload.failure, attemptId: payload.attemptId,
       attempt: (lastRetry(session, payload.turn, payload.step)?.retry ?? 0) + 1 })
   })
 
   return { onSessionEvent, onRequestError }
+}
+
+// stdout carries dsh's answer in headless mode and its protocol with --json, ACP and the SDK, so lines go to stderr.
+// A write to a closed stderr pipe (a tee that died) comes back as an 'error' event, which ends dsh when nobody listens.
+// Listen only while a line of ours is on its way, so dsh's own writes behave as they do without this plugin.
+const swallow = () => {}
+let writing = 0
+const written = () => { if (--writing === 0) process.stderr.off('error', swallow) }
+function print(line) {
+  if (writing++ === 0) process.stderr.on('error', swallow)
+  // Node reports a failed write to the callback first and emits the error on the next tick, before any setImmediate.
+  let once = () => { once = () => {}; setImmediate(written) }
+  try { process.stderr.write(`${line}\n`, () => once()) } catch { once = () => {}; written() }
 }
 
 export function apply(ctx, config = {}, internals = {}) {
@@ -299,7 +416,7 @@ export function apply(ctx, config = {}, internals = {}) {
 
   ctx.logger.exporter({ export: (m) => {
     const line = m.args?.[0]
-    if (typeof line === 'string' && line.startsWith('turn-doctor:')) console.log(line)
+    if (typeof line === 'string' && line.startsWith('turn-doctor:')) print(line)
   } })
 
   ctx.effect(() => ctx.on('llm/stream', (options, next) => stopwatch.wrap(options, next)), 'turn-doctor: stopwatch')
@@ -324,9 +441,9 @@ export function apply(ctx, config = {}, internals = {}) {
       const id = invocation.agent?.session?.id
       const own = reporter.list(id)
       const children = [...reporter.rings.entries()]
-        .filter(([sid]) => sid !== id && !String(sid).startsWith('session-'))
+        .filter(([sid]) => sid !== id)
         .flatMap(([, list]) => list)
-        .filter((v) => v.parentSession === id)
+        .filter((v) => v.origin === 'subagent' && v.parentSession === id)
       const all = [...own, ...children].sort((a, b) => b.at - a.at).slice(0, merged.keep)
       if (!all.length) return { kind: 'success', text: 'No failures recorded in this session.' }
       const text = all.map((v) => [

@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import { apply } from '../src/index.js'
 import { fakeCtx, fakeSession } from './helpers.js'
 
@@ -65,18 +65,72 @@ describe('apply', () => {
     expect(res.text).toContain('subagent deadbeef')
     expect(res.text).not.toContain('cafebabe')
   })
-  it('exporter only prints turn-doctor lines', () => {
-    const ctx = fakeCtx()
-    apply(ctx, { providers: {}, keep: 10 })
-    const printed = []
-    const orig = console.log
-    console.log = (l) => printed.push(l)
+  it('prints only its own log lines, on stderr and never on stdout', () => {
+    const ctx = fakeCtx(); apply(ctx, { providers: {}, keep: 10 })
+    const exporter = ctx._.exporter
+    const err = vi.spyOn(process.stderr, 'write').mockImplementation((_line, done) => { done?.(); return true })
+    const out = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
     try {
-      ctx._.exporter.export({ args: ['turn-doctor: hello'] })
-      ctx._.exporter.export({ args: ['other-plugin: nope'] })
-      ctx._.exporter.export({ args: [42] })
-    } finally { console.log = orig }
-    expect(printed).toEqual(['turn-doctor: hello'])
+      exporter.export({ args: ['turn-doctor: hello'] })
+      exporter.export({ args: ['other-plugin: hello'] })
+      exporter.export({ args: [new Error('not a string')] })
+      expect(err.mock.calls.map(([line]) => line)).toEqual(['turn-doctor: hello\n'])
+      expect(out).not.toHaveBeenCalled()
+      expect(log).not.toHaveBeenCalled()
+    } finally { err.mockRestore(); out.mockRestore(); log.mockRestore(); for (const d of ctx._.disposers.splice(0)) d?.() }
+  })
+
+  it('survives a closed stderr pipe, and listens for its error only while a line of its own is on its way', async () => {
+    await new Promise((resolve) => setImmediate(resolve))   // lines of earlier tests have settled
+    const before = process.stderr.listenerCount('error')
+    const ctx = fakeCtx(); apply(ctx, { providers: {}, keep: 10 })
+    const exporter = ctx._.exporter
+    const callbacks = []
+    const finish = (error) => callbacks.shift()(error)
+    const err = vi.spyOn(process.stderr, 'write').mockImplementation((_line, done) => { callbacks.push(done); return true })
+    try {
+      exporter.export({ args: ['turn-doctor: hello'] })
+      exporter.export({ args: ['turn-doctor: hello'] })
+      expect(process.stderr.listenerCount('error')).toBe(before + 1)
+      finish(new Error('write EPIPE'))
+      // Node emits the error one tick after it has called back, so the listener has to outlive the callback.
+      await new Promise((resolve) => process.nextTick(resolve))
+      expect(process.stderr.listenerCount('error')).toBe(before + 1)
+      expect(() => process.stderr.emit('error', new Error('write EPIPE'))).not.toThrow()
+      // The second line is still on its way, so the listener stays after the first one is done.
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(process.stderr.listenerCount('error')).toBe(before + 1)
+      const last = callbacks.shift()
+      last(new Error('write EPIPE')); last(new Error('write EPIPE'))   // a wrapper around stderr may call back twice
+      await new Promise((resolve) => setImmediate(resolve))
+      // dsh's own stderr writes fail as they do without the plugin.
+      expect(process.stderr.listenerCount('error')).toBe(before)
+      exporter.export({ args: ['turn-doctor: hello'] })   // and the next line of the plugin is covered again
+      expect(process.stderr.listenerCount('error')).toBe(before + 1)
+      callbacks.shift()(null)
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(process.stderr.listenerCount('error')).toBe(before)
+      err.mockImplementation(() => { throw new Error('closed') })
+      expect(() => exporter.export({ args: ['turn-doctor: hello'] })).not.toThrow()
+      expect(process.stderr.listenerCount('error')).toBe(before)
+    } finally { err.mockRestore(); for (const d of ctx._.disposers.splice(0)) d?.() }
+  })
+  it('still listens one tick after the write of a single line has called back, which is when Node reports the error', async () => {
+    await new Promise((resolve) => setImmediate(resolve))
+    const before = process.stderr.listenerCount('error')
+    const ctx = fakeCtx(); apply(ctx, { providers: {}, keep: 10 })
+    const exporter = ctx._.exporter
+    let done
+    const err = vi.spyOn(process.stderr, 'write').mockImplementation((_line, callback) => { done = callback; return true })
+    try {
+      exporter.export({ args: ['turn-doctor: hello'] })
+      done(new Error('write EPIPE'))
+      await new Promise((resolve) => process.nextTick(resolve))
+      expect(process.stderr.listenerCount('error')).toBe(before + 1)
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(process.stderr.listenerCount('error')).toBe(before)
+    } finally { err.mockRestore(); for (const d of ctx._.disposers.splice(0)) d?.() }
   })
 
   describe('dsh 0.4, which reports every finished attempt', () => {

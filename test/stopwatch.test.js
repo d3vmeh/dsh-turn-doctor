@@ -27,6 +27,8 @@ describe('stopwatch', () => {
     const r = sw.lastFor('s1')
     expect(r.firstChunkAt - r.startedAt).toBe(2100)
     expect(r.longestGapMs).toBe(300100)
+    expect(r.finalGapMs).toBe(300100)   // from the last reply bytes to the failure
+    expect(r.failed).toBe(true)
     expect(r.chunks).toBe(2)
     expect(r.finish).toEqual(finish.reason)
     expect(r.endedAt - r.startedAt).toBe(302700)
@@ -64,5 +66,44 @@ describe('stopwatch', () => {
     expect(sw.size()).toBe(200)
     expect(sw.lastFor('x9')).toBeUndefined()
     expect(sw.lastFor('x10')).toBeDefined()
+  })
+})
+
+describe('stopwatch, what ended the call', () => {
+  it('marks a call that threw as failed and one that finished as not', async () => {
+    const clock = { t: 0 }
+    const sw = createStopwatch(() => clock.t)
+    await drain(sw.wrap({ sessionId: 'ok' }, () => scripted(clock, [{ advance: 5, chunk: { type: 'text-delta' } }, { advance: 5, chunk: { type: 'finish', reason: { kind: 'stop' } } }])))
+    expect(sw.lastFor('ok').failed).toBe(false)
+    await expect(drain(sw.wrap({ sessionId: 'bad' }, () => scripted(clock, [{ advance: 5, chunk: { type: 'text-delta' } }, { advance: 5, throw: new Error('down') }])))).rejects.toThrow('down')
+    expect(sw.lastFor('bad').failed).toBe(true)
+  })
+})
+
+describe('stopwatch behind dsh-llm-gate', () => {
+  it('starts the clock when the request left the queue, not when it joined it', async () => {
+    const clock = { t: 0 }
+    const sw = createStopwatch(() => clock.t)
+    const options = { sessionId: 'q' }
+    const finish = { type: 'finish', reason: { kind: 'error', failure: { code: 'TIMEOUT', message: 'Request timed out.' } } }
+    // two minutes in the queue, then 300 s without an answer
+    const gated = async function* () { clock.t += 120000; (globalThis[Symbol.for('dsh-llm-gate.dispatched')] ??= new WeakMap()).set(options, clock.t); clock.t += 300500; yield finish }
+    await drain(sw.wrap(options, gated))
+    const r = sw.lastFor('q')
+    expect(r.endedAt - r.startedAt).toBe(300500)
+    expect(r.longestGapMs).toBe(300500)
+    expect(r.finalGapMs).toBe(300500)
+  })
+})
+
+describe('stopwatch behind dsh-llm-gate, a call that throws', () => {
+  it('still starts the clock when the request left the queue', async () => {
+    const clock = { t: 0 }
+    const sw = createStopwatch(() => clock.t)
+    const options = { sessionId: 'qt' }
+    const gated = async function* () { clock.t += 120000; (globalThis[Symbol.for('dsh-llm-gate.dispatched')] ??= new WeakMap()).set(options, clock.t); clock.t += 300500; throw new Error('terminated') }
+    await expect(drain(sw.wrap(options, gated))).rejects.toThrow('terminated')
+    const r = sw.lastFor('qt')
+    expect([r.endedAt - r.startedAt, r.finalGapMs, r.failed]).toEqual([300500, 300500, true])
   })
 })

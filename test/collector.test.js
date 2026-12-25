@@ -98,6 +98,7 @@ describe('collector', () => {
     expect(layers).toEqual(['compaction-token-cap', 'tool-timeout', 'max-tokens'])
     expect(rep.list(session.id)[1].verdict).toContain('web_fetch')
     expect(rep.list(session.id)[1].evidence).toBe('tool call timed out after 120000ms')
+    expect(rep.list(session.id)[2].hint).toContain('dsh-output-room')
   })
   it('tool timeout on dsh 0.1.1 (tool-result wrapped in a user message)', () => {
     const { rep, col } = setup()
@@ -122,6 +123,82 @@ describe('collector', () => {
     const child = fakeSession('abc123def')
     col.onSessionEvent(child, { type: 'turn/end', seq: 1, data: { turn: 1, reason: { kind: 'error', error: { code: 'AUTH', message: '401' } } } })
     expect(rep.list(child.id)[0].origin).toBe('subagent')
+  })
+  it('knows a subagent by its header on dsh 0.2 and later, whatever its id looks like', () => {
+    const { rep, col } = setup()
+    const fail = (s) => col.onSessionEvent(s, { type: 'turn/end', seq: 1, data: { turn: 1, reason: { kind: 'error', error: { code: 'AUTH', message: '401' } } } })
+    const acp = fakeSession('0b5f6c1e-uuid', { isSeeded: false })                       // a main session opened over ACP
+    const child = fakeSession('session-child', { isSeeded: false, origin: 'subagent' })
+    fail(acp); fail(child)
+    expect(rep.list(acp.id)[0].origin).toBeUndefined()
+    expect(rep.list(child.id)[0].origin).toBe('subagent')
+  })
+  it('says nothing about a compaction that dsh-context-budget skipped on purpose', () => {
+    const { rep, col } = setup()
+    const session = fakeSession()
+    col.onSessionEvent(session, { type: 'compaction/end', seq: 1, data: { compactionId: 'c', error: 'context-budget paused compaction because it ran on 2 steps in a row without helping. Run /compact or start a new session' } })
+    expect(rep.list(session.id)).toHaveLength(0)
+  })
+  it('does not call a turn unexplained that dsh-context-budget stopped on purpose', () => {
+    const { rep, col } = setup()
+    const session = fakeSession()
+    col.onSessionEvent(session, { type: 'turn/end', seq: 1, data: { turn: 1, reason: { kind: 'error', error: { code: 'MODEL_SWITCH_COMPACTION_FAILED',
+      message: 'Cannot switch to room/b: context compaction failed: context-budget paused compaction because it ran on 2 steps in a row without helping. Run /compact or start a new session. The previous request model is preserved' } } } })
+    expect(rep.list(session.id)).toHaveLength(0)
+  })
+  it('does not show the timing of a request that failed long before as evidence', () => {
+    const clock = { t: 0 }
+    const ctx = fakeCtx()
+    const config = { providers: {}, keep: 10 }
+    const sw = createStopwatch(() => clock.t)
+    const rep = createReporter(ctx, config, () => clock.t)
+    const col = createCollector({ stopwatch: sw, reporter: rep, config })
+    const session = fakeSession()
+    sw.store({ sessionId: session.id, startedAt: 0, endedAt: 300600, chunks: 0, longestGapMs: 300600, failed: true })
+    clock.t = 304000   // a few seconds later it still belongs to what failed
+    col.onSessionEvent(session, { type: 'turn/end', seq: 8, data: { turn: 1, reason: { kind: 'error', error: { code: 'TIMEOUT', message: 'Request timed out.' } } } })
+    expect(rep.list(session.id)[0].evidence).toContain('no reply bytes in 300.6 s')
+    rep.rings.clear()
+    clock.t = 900000   // ten minutes later something else ends the next turn
+    col.onSessionEvent(session, { type: 'turn/end', seq: 9, data: { turn: 2, reason: { kind: 'error', error: { code: 'UNKNOWN', message: 'tool registry is gone' } } } })
+    expect(rep.list(session.id)[0].evidence).toBe('no timing recorded for this call')
+    col.onSessionEvent(session, { type: 'compaction/end', seq: 10, data: { compactionId: 'c', error: 'no safe compaction range' } })
+    sw.store({ sessionId: session.id, purpose: 'compaction', startedAt: 0, endedAt: 4000, chunks: 3, firstChunkAt: 900, longestGapMs: 900 })
+    col.onSessionEvent(session, { type: 'compaction/end', seq: 11, data: { compactionId: 'd', error: 'no safe compaction range' } })
+    expect(rep.list(session.id).slice(1).map((v) => v.evidence)).toEqual(['no timing recorded for this call', 'no timing recorded for this call'])
+  })
+  it('treats the retry event of an attempt it already explained on dsh 0.4 as the same failure', () => {
+    const { rep, col } = setup()
+    const session = fakeSession()
+    const failure = { code: 'SERVER', message: '502' }
+    col.onRequestError({ agent: { session }, turn: 1, step: 1, provider: 'llamacpp', failure, attemptId: 'a1' })
+    const retry = { type: 'llm/retry', seq: 2, data: { retryId: 'r', turn: 1, step: 1, provider: 'llamacpp', retry: 1, maxRetries: 3, delayMs: 1, failure } }
+    session.events.push(retry)
+    col.onSessionEvent(session, retry)
+    expect(rep.list(session.id)).toHaveLength(1)
+  })
+  it("uses the route's own timeouts for a failed compaction", () => {
+    const { sw, rep, col } = setup({ providers: { llamacpp: { undiciTimeoutMs: 1800000 } }, keep: 10 })
+    const session = fakeSession()
+    sw.store({ sessionId: session.id, purpose: 'compaction', provider: 'llamacpp', startedAt: 0, endedAt: 1801000, chunks: 0, longestGapMs: 1801000, failed: true })
+    col.onSessionEvent(session, { type: 'compaction/end', seq: 1, data: { compactionId: 'c', error: 'Request timed out.' } })
+    expect(rep.list(session.id)[0].layer).toBe('undici-headers')
+  })
+  it('does not show the timing of an earlier, successful request as evidence', () => {
+    const { sw, rep, col } = setup()
+    const session = fakeSession()
+    sw.store({ sessionId: session.id, startedAt: 0, firstChunkAt: 800, endedAt: 3200, chunks: 2, longestGapMs: 2400, failed: false })
+    col.onSessionEvent(session, { type: 'turn/end', seq: 1, data: { turn: 1, reason: { kind: 'error', error: { code: 'UNKNOWN', message: 'tool registry is gone' } } } })
+    expect(rep.list(session.id)[0].evidence).toBe('no timing recorded for this call')
+  })
+  it('reports two failures of one step that dsh retried without a retry event, on dsh 0.4', () => {
+    const { rep, col } = setup()
+    const session = fakeSession()
+    const failure = { code: 'SERVER', message: '502' }
+    col.onRequestError({ agent: { session }, turn: 1, step: 1, provider: 'llamacpp', failure, attemptId: 'a1' })
+    col.onRequestError({ agent: { session }, turn: 1, step: 1, provider: 'llamacpp', failure, attemptId: 'a1' })
+    col.onRequestError({ agent: { session }, turn: 1, step: 1, provider: 'llamacpp', failure, attemptId: 'a2' })
+    expect(rep.list(session.id)).toHaveLength(2)
   })
   it('uses configured provider timeouts', () => {
     const { sw, rep, col } = setup({ providers: { llamacpp: { streamIdleTimeoutMs: 7200000, timeoutMs: 7200000, undiciTimeoutMs: 1800000 } }, keep: 10 })
